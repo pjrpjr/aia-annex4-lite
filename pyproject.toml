@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aia-annex4-lite"
+version = "0.1.0"
+description = "Pure-stdlib EU AI Act (EU) 2024/1689 verifier enforcing Art. 5 prohibited practices (EUR 35M/7%), 9/9 Annex IV Merkle root, Art. 12 SHA-256 event log chain, Art. 14/15 oversight & accuracy, Annex V EU DoC, and bilateral Ed25519 sealing."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+aia-annex4 = "adapters.eu_ai_act_annex_iv.ai_act_seal:main"
+
+[tool.setuptools.packages.find]
+include = ["sovereign_core*", "adapters*"]

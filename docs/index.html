@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>aia-annex4-lite — EU AI Act (EU) 2024/1689 High-Risk Annex IV & Art. 12 Log Sealer</title>
+  <meta name="description" content="Pure-stdlib EU AI Act (EU) 2024/1689 verifier enforcing Art. 5 prohibited practices (EUR 35M/7%), 9/9 Annex IV Merkle root, Art. 12 SHA-256 event log chain, Art. 14/15 oversight & accuracy, Annex V EU DoC, and bilateral Ed25519 sealing." />
+  <style>
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#060911; color:#e8eef7; line-height:1.6; }
+    .wrap { max-width:960px; margin:0 auto; padding:32px 20px; }
+    .badge { display:inline-block; padding:4px 10px; border-radius:999px; background:rgba(56,189,248,.14); border:1px solid rgba(56,189,248,.4); color:#38bdf8; font-size:12px; font-weight:600; }
+    h1 { margin:12px 0 8px; font-size:28px; }
+    .card { background:#101827; border:1px solid #1d2b42; border-radius:12px; padding:20px; margin-top:20px; }
+    pre { background:#070b14; padding:14px; border-radius:8px; overflow:auto; border:1px solid #1d2b42; color:#93c5fd; }
+    button { background:#10b981; color:#04130d; border:none; border-radius:8px; padding:10px 16px; font-weight:700; cursor:pointer; margin-right:8px; }
+    button.warn { background:#f59e0b; }
+    a { color:#38bdf8; }
+    #out { white-space:pre-wrap; font-family:ui-monospace,Menlo,monospace; font-size:13px; margin-top:14px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="badge">EU AI ACT (EU) 2024/1689 · ANNEX IV + ART. 12 · EUR 15M/3% & 35M/7% FINES</span>
+    <h1>aia-annex4-lite — EU AI Act (EU) 2024/1689 High-Risk Annex IV & Art. 12 Log Sealer</h1>
+    <p>Pure-stdlib EU AI Act (EU) 2024/1689 verifier enforcing Art. 5 prohibited practices (EUR 35M/7%), 9/9 Annex IV Merkle root, Art. 12 SHA-256 event log chain, Art. 14/15 oversight & accuracy, Annex V EU DoC, and bilateral Ed25519 sealing.</p>
+    <p><a href="https://pjrpjr.github.io/">← Sovereign Proof Hub</a> · <a href="https://github.com/pjrpjr/aia-annex4-lite">GitHub Repo (MIT)</a> · <a href="https://github.com/pjrpjr/sovereign-verify-mcp">12-Tool MCP Server</a> · <a href="https://store-v2.206.189.67.53.sslip.io/x402/info">Live x402 API</a></p>
+    <div class="card">
+      <h2>Instant CLI &amp; Homebrew</h2>
+      <pre>uvx --from git+https://github.com/pjrpjr/aia-annex4-lite aia-annex4
+brew tap pjrpjr/sovereign &amp;&amp; brew install aia-annex4-lite</pre>
+    </div>
+    <div class="card">
+      <h2>Interactive Offline Pre-Flight Simulator (Zero-CDN, 100% Local Browser)</h2>
+      <button onclick="runSim(false)">Run PASS Scenario</button>
+      <button class="warn" onclick="runSim(true)">Run Statutory BLOCKER Scenario</button>
+      <pre id="out">Click a button above to evaluate locally in-browser.</pre>
+    </div>
+  </div>
+  <script>
+function runSim(fail){
+  const art5Hits = fail ? ["social_scoring"] : [];
+  const logValid = !fail;
+  document.getElementById("out").textContent = JSON.stringify({
+    regulation: "Regulation (EU) 2024/1689 (EU AI Act)",
+    high_risk_category: "ANNEX_III_5B_CREDITWORTHINESS",
+    art5_prohibited_hits: art5Hits,
+    annex_iv_sections_verified: fail ? 8 : 9,
+    art12_log_chain_valid: logValid,
+    art12_log_retention_days: 365,
+    max_fine_exposure_eur: fail ? 35000000 : 15000000,
+    verdict: fail ? "BLOCK_EU_AI_ACT_NONCOMPLIANT" : "PASS_EU_AI_ACT_ANNEX_IV_SEALED"
+  }, null, 2);
+}
+</script>
+</body>
+</html>
