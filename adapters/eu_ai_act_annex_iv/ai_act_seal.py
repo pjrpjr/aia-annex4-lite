@@ -3,11 +3,15 @@
 Zero external Python dependencies: Python 3 stdlib + OpenSSL Ed25519 / RFC 3161 TSA.
 Covers:
   - Article 5 prohibited AI practice hard blocker (up to EUR 35M or 7% turnover)
-  - All 9 mandatory Annex IV technical documentation sections + deterministic Merkle root
+  - Deterministic Annex IV technical documentation auditors across all 9 mandatory
+    sections (23 required statutory controls) with exact completeness & gap scoring
+  - Missing-evidence, placeholder-digest, duplicate-digest, and inline/file hash
+    fail-closed checks
   - Article 12 automatic event log SHA-256 hash-chain & monotonic timestamp verifier
   - Article 19(1) >= 6 months (180 days) automatic log retention check
   - Article 14 human oversight & Article 15 accuracy/robustness/cybersecurity gate
-  - Annex V EU Declaration of Conformity + Provider QMS & Conformity Assessor dual-key seal.
+  - Annex V EU Declaration of Conformity + Provider QMS & Conformity Assessor
+    bilateral dual-key Ed25519 + RFC 3161 tamper-evident report seal.
 """
 
 from __future__ import annotations
@@ -16,7 +20,6 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -25,9 +28,29 @@ from sovereign_core.cosign import (
     DEFAULT_KEY_DIR,
     append_chained_ledger,
     cosign_attestation,
-    merkle_root_hex,
     render_cosigned_dossier,
     verify_cosigned_attestation,
+)
+
+from .annex_iv_auditor import (
+    ANNEX_IV_AUDIT_SCHEMA,
+    ANNEX_IV_REQUIRED_SECTIONS,
+    ANNEX_IV_SECTION_SPECS,
+    ANNEX_IV_SPEC_MAP,
+    ANNEX_IV_TOTAL_CONTROLS,
+    ART5_PROHIBITED_PRACTICES,
+    MIN_ART12_LOG_RETENTION_DAYS,
+    REPORT_SEAL_SCHEMA,
+    SECTION_AUDITORS,
+    audit_annex_iv_documentation,
+    build_sample_annex_iv_sections,
+    build_sealed_report,
+    is_strict_true,
+    parse_capability_flags,
+    parse_strict_int,
+    parse_strict_unit_float,
+    validate_sha256_digest,
+    verify_annex_iv_audit_integrity,
 )
 
 ADAPTER_NAME = "eu_ai_act_annex_iv"
@@ -35,36 +58,10 @@ SCHEMA_VERSION = "eu.ai_act.2024_1689.annex_iv_art12.v1"
 PRIMARY_ROLE = "ai_provider_qms_officer"
 COUNTERPARTY_ROLE = "independent_conformity_assessor"
 
-MIN_ART12_LOG_RETENTION_DAYS = 180
 HIGH_RISK_FINE_CAP_EUR = 15_000_000
 HIGH_RISK_TURNOVER_PCT = 3.0
 ART5_FINE_CAP_EUR = 35_000_000
 ART5_TURNOVER_PCT = 7.0
-
-ART5_PROHIBITED_PRACTICES = frozenset({
-    "subliminal_manipulation",
-    "vulnerability_exploitation",
-    "social_scoring",
-    "predictive_policing_profiling_only",
-    "untargeted_facial_scraping",
-    "workplace_education_emotion_inference",
-    "biometric_categorisation_sensitive",
-    "realtime_remote_biometric_public_unexempt",
-})
-
-ANNEX_IV_REQUIRED_SECTIONS = (
-    "1_general_description",
-    "2_design_and_development",
-    "3_monitoring_functioning_control",
-    "4_performance_metrics",
-    "5_risk_management_art9",
-    "6_lifecycle_changes",
-    "7_harmonised_standards",
-    "8_eu_doc_copy_annex_v",
-    "9_post_market_monitoring_art72",
-)
-
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -83,23 +80,41 @@ def _hash_log_entry(entry: Mapping[str, Any]) -> str:
     return sha256_hex(canonical_json(body))
 
 
-def verify_art12_log_chain(logs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def verify_art12_log_chain(logs: Any) -> dict[str, Any]:
     """Verify Article 12 tamper-evident SHA-256 hash chain & monotonic timestamps."""
     errors: list[str] = []
+    if logs is None:
+        return {"valid": False, "count": 0, "head_sha256": "", "errors": ["EMPTY_ART12_LOG_CHAIN"]}
+    if not isinstance(logs, (list, tuple)):
+        return {"valid": False, "count": 0, "head_sha256": "", "errors": ["ART12_LOGS_NOT_SEQUENCE"]}
     if not logs:
         return {"valid": False, "count": 0, "head_sha256": "", "errors": ["EMPTY_ART12_LOG_CHAIN"]}
 
     prev_hash = "0" * 64
     prev_dt: datetime | None = None
+    seen_event_ids: set[str] = set()
     required_fields = ("event_id", "timestamp_utc", "model_version_sha256", "input_ref_sha256", "decision_outcome")
+    hash_fields = ("model_version_sha256", "input_ref_sha256")
 
     for idx, entry in enumerate(logs):
         if not isinstance(entry, Mapping):
             errors.append(f"LOG_{idx}_NOT_OBJECT")
             continue
         for rf in required_fields:
-            if not str(entry.get(rf) or "").strip():
+            raw_val = entry.get(rf)
+            if not isinstance(raw_val, str) or not raw_val.strip():
                 errors.append(f"LOG_{idx}_MISSING_{rf}")
+        event_id = str(entry.get("event_id") or "").strip()
+        if event_id:
+            if event_id in seen_event_ids:
+                errors.append(f"LOG_{idx}_DUPLICATE_event_id")
+            seen_event_ids.add(event_id)
+        for hf in hash_fields:
+            raw_h = entry.get(hf)
+            if isinstance(raw_h, str) and raw_h.strip():
+                ok_h, _, _ = validate_sha256_digest(raw_h)
+                if not ok_h:
+                    errors.append(f"LOG_{idx}_INVALID_{hf}")
         if str(entry.get("prev_hash") or "").lower() != prev_hash:
             errors.append(f"LOG_{idx}_PREV_HASH_BROKEN")
         expected_sha = _hash_log_entry(entry)
@@ -123,96 +138,190 @@ def verify_art12_log_chain(logs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-def build_ai_act_doc_annex_v(package: Mapping[str, Any], *, payload: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def build_ai_act_doc_annex_v(
+    package: Mapping[str, Any],
+    *,
+    payload: Mapping[str, Any],
+    generated_at_utc: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     """Build Regulation (EU) 2024/1689 Annex V EU Declaration of Conformity."""
+    pkg = package if isinstance(package, Mapping) else {}
+    tech_evidence: dict[str, Any] = {
+        "high_risk_category": payload["high_risk_category"],
+        "annex_iv_merkle_root": payload["annex_iv_merkle_root"],
+        "art12_log_chain_head_sha256": payload["art12_log_chain_head_sha256"],
+        "art12_log_retention_days": payload["art12_log_retention_days"],
+    }
+    if "annex_iv_evidence_merkle_root" in payload:
+        tech_evidence["annex_iv_evidence_merkle_root"] = payload["annex_iv_evidence_merkle_root"]
+    if "annex_iv_audit_report_sha256" in payload:
+        tech_evidence["annex_iv_audit_report_sha256"] = payload["annex_iv_audit_report_sha256"]
+
     doc = {
         "schema": "eu.ai_act.2024_1689.annex_v.doc.v1",
         "regulation": "Regulation (EU) 2024/1689 (EU AI Act) Article 47 & Annex V",
-        "generated_at_utc": utc_now_iso(),
+        "generated_at_utc": generated_at_utc or utc_now_iso(),
         "annex_v_fields": {
-            "ai_system_name_and_type": str(package.get("system_name") or "").strip(),
-            "system_version": str(package.get("system_version") or "").strip(),
-            "provider_name_and_address": str(package.get("provider_name_and_address") or "").strip(),
+            "ai_system_name_and_type": str(pkg.get("system_name") or "").strip(),
+            "system_version": str(pkg.get("system_version") or "").strip(),
+            "provider_name_and_address": str(pkg.get("provider_name_and_address") or "").strip(),
             "sole_responsibility_statement": "This EU Declaration of Conformity is issued under the sole responsibility of the provider.",
             "conformity_statement": "The high-risk AI system complies with Regulation (EU) 2024/1689 Chapter III Section 2 (Articles 8-15) and GDPR/EU data protection law.",
-            "harmonised_standards_referenced": str(package.get("harmonised_standards") or "").strip(),
-            "notified_body_reference": str(package.get("notified_body_reference") or "Annex VI Internal Control (Module A)").strip(),
-            "signatory_identity": str(package.get("signatory_identity") or "").strip(),
+            "harmonised_standards_referenced": str(pkg.get("harmonised_standards") or "").strip(),
+            "notified_body_reference": str(pkg.get("notified_body_reference") or "Annex VI Internal Control (Module A)").strip(),
+            "signatory_identity": str(pkg.get("signatory_identity") or "").strip(),
         },
-        "technical_evidence": {
-            "high_risk_category": payload["high_risk_category"],
-            "annex_iv_merkle_root": payload["annex_iv_merkle_root"],
-            "art12_log_chain_head_sha256": payload["art12_log_chain_head_sha256"],
-            "art12_log_retention_days": payload["art12_log_retention_days"],
-        },
+        "technical_evidence": tech_evidence,
     }
-    required = ("ai_system_name_and_type", "system_version", "provider_name_and_address", "signatory_identity")
+    required = (
+        "ai_system_name_and_type",
+        "system_version",
+        "provider_name_and_address",
+        "harmonised_standards_referenced",
+        "signatory_identity",
+    )
     missing = [k for k in required if not doc["annex_v_fields"].get(k)]
     return doc, missing
 
 
-def evaluate_ai_act_package(package: Mapping[str, Any]) -> dict[str, Any]:
-    """Deterministically evaluate EU AI Act High-Risk Annex IV + Art. 12 logging package."""
+def evaluate_ai_act_package(
+    package: Mapping[str, Any],
+    *,
+    evidence_root: Path | None = None,
+    generated_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Deterministically evaluate EU AI Act High-Risk Annex IV + Art. 12 logging package (fail-closed)."""
     blockers: list[str] = []
     warnings: list[str] = []
 
-    system_id = str(package.get("system_id") or "AI-SYS").strip()
-    system_version = str(package.get("system_version") or "").strip()
-    high_risk_cat = str(package.get("high_risk_category") or "ANNEX_III_CRITICAL_INFRASTRUCTURE").strip().upper()
-    retention_days = int(package.get("art12_log_retention_days") or 0)
+    if not isinstance(package, Mapping):
+        empty_audit = audit_annex_iv_documentation({})
+        pre_payload = {
+            "schema_version": SCHEMA_VERSION,
+            "regulation": "Regulation (EU) 2024/1689 (EU AI Act)",
+            "system_id": "UNSPECIFIED",
+            "system_version": "",
+            "high_risk_category": "UNSPECIFIED",
+            "art5_prohibited_hits_cnt": 0,
+            "annex_iv_sections_verified_cnt": 0,
+            "annex_iv_sections_required_cnt": len(ANNEX_IV_REQUIRED_SECTIONS),
+            "annex_iv_controls_verified_cnt": 0,
+            "annex_iv_controls_required_cnt": ANNEX_IV_TOTAL_CONTROLS,
+            "annex_iv_completeness_score": 0.0,
+            "annex_iv_gap_score": 100.0,
+            "annex_iv_gap_cnt": empty_audit["gap_cnt"],
+            "annex_iv_merkle_root": empty_audit["annex_iv_merkle_root"],
+            "annex_iv_evidence_merkle_root": empty_audit["annex_iv_evidence_merkle_root"],
+            "annex_iv_audit_report_sha256": empty_audit["report_sha256"],
+            "art12_log_entries_verified": 0,
+            "art12_log_chain_valid": False,
+            "art12_log_chain_head_sha256": "",
+            "art12_log_retention_days": 0,
+            "art15_accuracy_score": 0.0,
+            "max_fine_exposure_eur": HIGH_RISK_FINE_CAP_EUR,
+            "retention_years": 10,
+        }
+        eu_doc, _ = build_ai_act_doc_annex_v({}, payload=pre_payload, generated_at_utc=generated_at_utc)
+        payload = {
+            **pre_payload,
+            "annex_v_doc_sha256": sha256_hex(canonical_json(eu_doc)),
+            "ai_act_pass": False,
+        }
+        return {
+            "adapter": ADAPTER_NAME,
+            "subject": "aisys:UNSPECIFIED|ver:|cat:UNSPECIFIED",
+            "ai_act_pass": False,
+            "verdict": "BLOCK_EU_AI_ACT_NONCOMPLIANT",
+            "exit_code": 2,
+            "blockers": ["PACKAGE_NOT_MAPPING"],
+            "warnings": [],
+            "completeness_score": 0.0,
+            "gap_score": 100.0,
+            "gaps": empty_audit["gaps"],
+            "annex_iv_audit": empty_audit,
+            "eu_doc_annex_v": eu_doc,
+            "payload": payload,
+        }
 
-    # 1. Article 5 Prohibited AI Practice Hard Gate (EUR 35M / 7%)
-    declared_caps = {str(c).strip().lower() for c in (package.get("capability_flags") or [])}
-    prohibited_hits = sorted(declared_caps & ART5_PROHIBITED_PRACTICES)
-    for hit in prohibited_hits:
-        blockers.append(f"ART5_PROHIBITED_AI_PRACTICE:{hit}:MAX_FINE_EUR_35M_OR_7PCT")
-
-    # 2. Annex IV all 9 mandatory technical documentation sections
-    annex_iv = package.get("annex_iv_sections") or {}
-    annex_iv_leaves: list[tuple[str, str]] = []
-    missing_sections: list[str] = []
-    if not isinstance(annex_iv, Mapping):
-        blockers.append("ANNEX_IV_SECTIONS_NOT_MAPPING")
+    raw_sys_id = package.get("system_id")
+    if isinstance(raw_sys_id, str) and raw_sys_id.strip():
+        system_id = raw_sys_id.strip()
     else:
-        for sec in ANNEX_IV_REQUIRED_SECTIONS:
-            item = annex_iv.get(sec)
-            if not isinstance(item, Mapping):
-                missing_sections.append(sec)
-                continue
-            doc_sha = str(item.get("sha256") or "").strip().lower()
-            summary = str(item.get("summary") or "").strip()
-            if not _HEX64_RE.match(doc_sha) or not summary:
-                missing_sections.append(sec)
-                continue
-            annex_iv_leaves.append((f"annex_iv:{sec}", doc_sha))
-    for ms in missing_sections:
-        blockers.append(f"ANNEX_IV_MISSING_OR_INVALID_SECTION:{ms}")
-    annex_iv_merkle_root = merkle_root_hex(annex_iv_leaves)
+        system_id = "UNSPECIFIED"
+        blockers.append("MISSING_SYSTEM_ID")
 
-    # 3. Article 12 automatic event log chain & Article 19 retention >= 180 days
-    log_check = verify_art12_log_chain(package.get("art12_event_logs") or [])
+    system_version = str(package.get("system_version") or "").strip() if isinstance(package.get("system_version"), str) else ""
+    raw_hrc = package.get("high_risk_category")
+    if isinstance(raw_hrc, str) and raw_hrc.strip():
+        high_risk_cat = raw_hrc.strip().upper()
+    else:
+        high_risk_cat = "UNSPECIFIED"
+        blockers.append("MISSING_HIGH_RISK_CATEGORY")
+
+    # 1. Article 5 Prohibited AI Practice Hard Gate (EUR 35M / 7%) — fail-closed on malformed flags
+    declared_caps, cap_err = parse_capability_flags(package.get("capability_flags"))
+    prohibited_hits: list[str] = []
+    if cap_err is not None:
+        blockers.append(cap_err)
+    elif declared_caps is not None:
+        prohibited_hits = sorted(declared_caps & ART5_PROHIBITED_PRACTICES)
+        for hit in prohibited_hits:
+            blockers.append(f"ART5_PROHIBITED_AI_PRACTICE:{hit}:MAX_FINE_EUR_35M_OR_7PCT")
+
+    # 2. Article 12 automatic event log chain & Article 19 retention >= 180 days
+    log_check = verify_art12_log_chain(package.get("art12_event_logs"))
     if not log_check["valid"]:
         for err in log_check["errors"]:
             blockers.append(f"ART12_LOG_CHAIN_FAILED:{err}")
-    if retention_days < MIN_ART12_LOG_RETENTION_DAYS:
-        blockers.append(f"ART19_LOG_RETENTION_TOO_SHORT:{retention_days}d<180d")
 
-    # 4. Article 14 Human Oversight & Article 15 Accuracy/Robustness/Cybersecurity
-    oversight = package.get("art14_human_oversight") or {}
-    if not bool(oversight.get("stop_button_verified")) or not bool(oversight.get("human_override_enabled")):
+    parsed_retention = parse_strict_int(package.get("art12_log_retention_days"))
+    if parsed_retention is None:
+        retention_days = 0
+        blockers.append("ART19_LOG_RETENTION_INVALID_OR_MISSING")
+    else:
+        retention_days = parsed_retention
+        if retention_days < MIN_ART12_LOG_RETENTION_DAYS:
+            blockers.append(f"ART19_LOG_RETENTION_TOO_SHORT:{retention_days}d<180d")
+
+    # 3. Deterministic Annex IV Technical Documentation Audit (all 9 sections + 23 controls + gap scoring)
+    annex_iv_audit = audit_annex_iv_documentation(
+        package,
+        log_check=log_check,
+        evidence_root=evidence_root,
+    )
+    for b in annex_iv_audit["blockers"]:
+        if b not in blockers:
+            blockers.append(b)
+    warnings.extend(annex_iv_audit["warnings"])
+    if not annex_iv_audit["all_sections_pass"] and not any(b.startswith("ANNEX_IV_") for b in blockers):
+        blockers.append("ANNEX_IV_AUDIT_INCOMPLETE")
+
+    # 4. Article 14 Human Oversight & Article 15 Accuracy/Robustness/Cybersecurity (strict types, fail-closed)
+    oversight = package.get("art14_human_oversight")
+    if not isinstance(oversight, Mapping):
+        blockers.append("ART14_HUMAN_OVERSIGHT_NOT_MAPPING")
+    elif not is_strict_true(oversight.get("stop_button_verified")) or not is_strict_true(oversight.get("human_override_enabled")):
         blockers.append("ART14_HUMAN_OVERSIGHT_CONTROLS_INCOMPLETE")
 
-    metrics = package.get("art15_metrics") or {}
-    acc = float(metrics.get("accuracy_score", 0.0) or 0.0)
-    min_acc = float(metrics.get("min_required_accuracy", 0.90) or 0.90)
-    robustness_tested = bool(metrics.get("adversarial_robustness_tested", False))
-    cyber_tested = bool(metrics.get("cybersecurity_resilience_tested", False))
-    if acc < min_acc:
-        blockers.append(f"ART15_ACCURACY_BELOW_THRESHOLD:{acc:.4f}<{min_acc:.4f}")
-    if not robustness_tested:
-        blockers.append("ART15_MISSING_ADVERSARIAL_ROBUSTNESS_TEST")
-    if not cyber_tested:
-        blockers.append("ART15_MISSING_CYBERSECURITY_RESILIENCE_TEST")
+    metrics = package.get("art15_metrics")
+    acc = 0.0
+    if not isinstance(metrics, Mapping):
+        blockers.append("ART15_METRICS_NOT_MAPPING")
+    else:
+        parsed_acc = parse_strict_unit_float(metrics.get("accuracy_score"))
+        parsed_min_acc = parse_strict_unit_float(metrics.get("min_required_accuracy", 0.90))
+        if parsed_acc is None:
+            blockers.append("ART15_INVALID_ACCURACY_SCORE")
+        else:
+            acc = parsed_acc
+        if parsed_min_acc is None or parsed_min_acc <= 0.0:
+            blockers.append("ART15_INVALID_MIN_REQUIRED_ACCURACY")
+        elif parsed_acc is not None and parsed_acc < parsed_min_acc:
+            blockers.append(f"ART15_ACCURACY_BELOW_THRESHOLD:{parsed_acc:.4f}<{parsed_min_acc:.4f}")
+        if not is_strict_true(metrics.get("adversarial_robustness_tested")):
+            blockers.append("ART15_MISSING_ADVERSARIAL_ROBUSTNESS_TEST")
+        if not is_strict_true(metrics.get("cybersecurity_resilience_tested")):
+            blockers.append("ART15_MISSING_CYBERSECURITY_RESILIENCE_TEST")
 
     pre_payload = {
         "schema_version": SCHEMA_VERSION,
@@ -221,9 +330,16 @@ def evaluate_ai_act_package(package: Mapping[str, Any]) -> dict[str, Any]:
         "system_version": system_version,
         "high_risk_category": high_risk_cat,
         "art5_prohibited_hits_cnt": len(prohibited_hits),
-        "annex_iv_sections_verified_cnt": len(annex_iv_leaves),
-        "annex_iv_sections_required_cnt": len(ANNEX_IV_REQUIRED_SECTIONS),
-        "annex_iv_merkle_root": annex_iv_merkle_root,
+        "annex_iv_sections_verified_cnt": annex_iv_audit["sections_passed_cnt"],
+        "annex_iv_sections_required_cnt": annex_iv_audit["sections_required_cnt"],
+        "annex_iv_controls_verified_cnt": annex_iv_audit["controls_verified_cnt"],
+        "annex_iv_controls_required_cnt": annex_iv_audit["controls_required_cnt"],
+        "annex_iv_completeness_score": annex_iv_audit["completeness_score"],
+        "annex_iv_gap_score": annex_iv_audit["gap_score"],
+        "annex_iv_gap_cnt": annex_iv_audit["gap_cnt"],
+        "annex_iv_merkle_root": annex_iv_audit["annex_iv_merkle_root"],
+        "annex_iv_evidence_merkle_root": annex_iv_audit["annex_iv_evidence_merkle_root"],
+        "annex_iv_audit_report_sha256": annex_iv_audit["report_sha256"],
         "art12_log_entries_verified": log_check["count"] if log_check["valid"] else 0,
         "art12_log_chain_valid": log_check["valid"],
         "art12_log_chain_head_sha256": log_check["head_sha256"],
@@ -232,11 +348,20 @@ def evaluate_ai_act_package(package: Mapping[str, Any]) -> dict[str, Any]:
         "max_fine_exposure_eur": ART5_FINE_CAP_EUR if prohibited_hits else HIGH_RISK_FINE_CAP_EUR,
         "retention_years": 10,
     }
-    eu_doc, missing_doc_fields = build_ai_act_doc_annex_v(package, payload=pre_payload)
+    eu_doc, missing_doc_fields = build_ai_act_doc_annex_v(
+        package,
+        payload=pre_payload,
+        generated_at_utc=generated_at_utc,
+    )
     for mf in missing_doc_fields:
         blockers.append(f"ANNEX_V_DOC_MISSING_FIELD:{mf}")
 
-    ai_act_pass = len(blockers) == 0
+    ai_act_pass = (
+        len(blockers) == 0
+        and annex_iv_audit["all_sections_pass"] is True
+        and annex_iv_audit["gap_cnt"] == 0
+        and annex_iv_audit["completeness_score"] == 100.0
+    )
     payload = {
         **pre_payload,
         "annex_v_doc_sha256": sha256_hex(canonical_json(eu_doc)),
@@ -251,6 +376,10 @@ def evaluate_ai_act_package(package: Mapping[str, Any]) -> dict[str, Any]:
         "exit_code": 0 if ai_act_pass else 2,
         "blockers": blockers,
         "warnings": warnings,
+        "completeness_score": annex_iv_audit["completeness_score"],
+        "gap_score": annex_iv_audit["gap_score"],
+        "gaps": annex_iv_audit["gaps"],
+        "annex_iv_audit": annex_iv_audit,
         "eu_doc_annex_v": eu_doc,
         "payload": payload,
     }
@@ -264,10 +393,17 @@ def seal_ai_act_attestation(
     ledger_path: Path | None = None,
     nonce: str = "",
     deterministic_tsq: bool = False,
+    evidence_root: Path | None = None,
+    generated_at_utc: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate EU AI Act Annex IV + Art. 12 package and bilaterally dual-sign on strict PASS."""
-    ev = evaluate_ai_act_package(package)
+    ev = evaluate_ai_act_package(
+        package,
+        evidence_root=evidence_root,
+        generated_at_utc=generated_at_utc,
+    )
     cert: dict[str, Any] | None = None
+    sealed_report: dict[str, Any] | None = None
     ledger_record: dict[str, Any] | None = None
 
     if ev["ai_act_pass"]:
@@ -282,6 +418,7 @@ def seal_ai_act_attestation(
             nonce=nonce or f"AIA-{ev['payload']['system_id']}-{ev['payload']['system_version']}",
             deterministic_tsq=deterministic_tsq,
         )
+        sealed_report = build_sealed_report(evaluation=ev, certificate=cert)
         if ledger_path is not None:
             ledger_record = append_chained_ledger(
                 {
@@ -289,19 +426,28 @@ def seal_ai_act_attestation(
                     "cert_id": cert["cert_id"],
                     "subject": ev["subject"],
                     "annex_iv_merkle_root": ev["payload"]["annex_iv_merkle_root"],
+                    "annex_iv_evidence_merkle_root": ev["payload"]["annex_iv_evidence_merkle_root"],
+                    "annex_iv_audit_report_sha256": ev["payload"]["annex_iv_audit_report_sha256"],
+                    "seal_sha256": sealed_report["seal"]["seal_sha256"],
                     "payload_sha256": cert["payload_sha256"],
                 },
                 ledger_path=ledger_path,
             )
 
     p = ev["payload"]
+    seal_sha = sealed_report["seal"]["seal_sha256"] if sealed_report else "UNSEALED-FAIL-CLOSED"
+    gap_lines = [
+        f"- [{g['severity']}] {g['annex_clause']} ({g['section_id']}.{g['control_id']}): {g['code']} — {g['detail']}"
+        for g in ev["gaps"]
+    ]
     md, html_doc = render_cosigned_dossier(
         cert,
         title="EU AI Act (EU) 2024/1689 High-Risk Annex IV & Art. 12 Seal",
         subject=ev["subject"],
         headline_metrics=[
             ("Verdict", ev["verdict"]),
-            ("Annex IV", f"{p['annex_iv_sections_verified_cnt']}/9"),
+            ("Annex IV", f"{p['annex_iv_sections_verified_cnt']}/9 ({p['annex_iv_controls_verified_cnt']}/{p['annex_iv_controls_required_cnt']} controls)"),
+            ("Completeness", f"{p['annex_iv_completeness_score']:.2f}% (Gap {p['annex_iv_gap_score']:.2f})"),
             ("Art. 12 Logs", f"{p['art12_log_entries_verified']} chained"),
             ("Accuracy", f"{p['art15_accuracy_score']*100:.2f}%"),
             ("Fine Shield", f"EUR {p['max_fine_exposure_eur']:,}"),
@@ -309,9 +455,18 @@ def seal_ai_act_attestation(
         sections=[
             (
                 "Cryptographic Bindings",
-                f"- Annex IV Merkle Root: `{p['annex_iv_merkle_root']}`\n"
+                f"- Annex IV Section Merkle Root: `{p['annex_iv_merkle_root']}`\n"
+                f"- Annex IV Evidence Merkle Root: `{p['annex_iv_evidence_merkle_root']}`\n"
+                f"- Annex IV Audit Report SHA-256: `{p['annex_iv_audit_report_sha256']}`\n"
+                f"- Tamper-Evident Report Seal SHA-256: `{seal_sha}`\n"
                 f"- Art. 12 Log Chain Head: `{p['art12_log_chain_head_sha256']}`\n"
                 f"- Annex V EU DoC SHA-256: `{p['annex_v_doc_sha256']}`",
+            ),
+            (
+                "Annex IV Gaps",
+                "\n".join(gap_lines)
+                if gap_lines
+                else "None — 9/9 Annex IV sections and 23/23 statutory evidence controls verified (100.00% completeness).",
             ),
             (
                 "Blockers",
@@ -328,8 +483,10 @@ def seal_ai_act_attestation(
         "verdict": ev["verdict"],
         "exit_code": ev["exit_code"],
         "evaluation": ev,
+        "annex_iv_audit": ev["annex_iv_audit"],
         "eu_doc_annex_v": ev["eu_doc_annex_v"],
         "certificate": cert,
+        "sealed_report": sealed_report,
         "ledger_record": ledger_record,
         "dossier_md": md,
         "dossier_html": html_doc,
@@ -337,7 +494,12 @@ def seal_ai_act_attestation(
 
 
 def verify_ai_act_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None) -> tuple[bool, str]:
-    """Verify bilateral Provider QMS + Conformity Assessor Ed25519 + RFC 3161 bundle."""
+    """Verify bilateral Provider QMS + Conformity Assessor Ed25519 + RFC 3161 bundle (fail-closed)."""
+    if not isinstance(cert, Mapping):
+        return False, "certificate_not_mapping"
+    if cert.get("adapter") != ADAPTER_NAME:
+        return False, "unexpected_adapter"
+
     ok, reason = verify_cosigned_attestation(
         dict(cert),
         require_distinct_keys=True,
@@ -346,10 +508,139 @@ def verify_ai_act_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None
     )
     if not ok:
         return False, reason
-    payload = cert.get("payload") or {}
-    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("ai_act_pass"):
+
+    payload = cert.get("payload")
+    if not isinstance(payload, Mapping):
         return False, "invalid_ai_act_payload_state"
+    if payload.get("schema_version") != SCHEMA_VERSION or payload.get("ai_act_pass") is not True:
+        return False, "invalid_ai_act_payload_state"
+    if parse_strict_int(payload.get("art5_prohibited_hits_cnt")) != 0:
+        return False, "art5_prohibited_hits_nonzero"
+    if (
+        parse_strict_int(payload.get("annex_iv_sections_verified_cnt")) != len(ANNEX_IV_REQUIRED_SECTIONS)
+        or parse_strict_int(payload.get("annex_iv_sections_required_cnt")) != len(ANNEX_IV_REQUIRED_SECTIONS)
+    ):
+        return False, "annex_iv_sections_incomplete"
+    if payload.get("art12_log_chain_valid") is not True:
+        return False, "art12_log_chain_invalid"
+    log_cnt = parse_strict_int(payload.get("art12_log_entries_verified"))
+    if log_cnt is None or log_cnt < 1:
+        return False, "art12_log_entries_insufficient"
+    ret_days = parse_strict_int(payload.get("art12_log_retention_days"))
+    if ret_days is None or ret_days < MIN_ART12_LOG_RETENTION_DAYS:
+        return False, "art19_retention_insufficient"
+
+    for digest_key in ("annex_iv_merkle_root", "art12_log_chain_head_sha256", "annex_v_doc_sha256"):
+        d_ok, _, _ = validate_sha256_digest(payload.get(digest_key))
+        if not d_ok:
+            return False, f"invalid_payload_digest:{digest_key}"
+
+    if "annex_iv_audit_report_sha256" in payload:
+        if payload.get("annex_iv_completeness_score") != 100.0:
+            return False, "annex_iv_completeness_below_100"
+        if payload.get("annex_iv_gap_score") != 0.0 or parse_strict_int(payload.get("annex_iv_gap_cnt")) != 0:
+            return False, "annex_iv_gaps_nonzero"
+        if (
+            parse_strict_int(payload.get("annex_iv_controls_verified_cnt")) != ANNEX_IV_TOTAL_CONTROLS
+            or parse_strict_int(payload.get("annex_iv_controls_required_cnt")) != ANNEX_IV_TOTAL_CONTROLS
+        ):
+            return False, "annex_iv_controls_incomplete"
+        for audit_digest_key in ("annex_iv_audit_report_sha256", "annex_iv_evidence_merkle_root"):
+            ad_ok, _, _ = validate_sha256_digest(payload.get(audit_digest_key))
+            if not ad_ok:
+                return False, f"invalid_payload_digest:{audit_digest_key}"
+
     return True, reason
+
+
+def verify_sealed_ai_act_report(
+    sealed_report: Any,
+    *,
+    ca_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Offline verify a tamper-evident sealed report binding audit report, Annex V DoC, and bilateral cert."""
+    if not isinstance(sealed_report, Mapping):
+        return False, "sealed_report_not_mapping"
+    if sealed_report.get("schema") != REPORT_SEAL_SCHEMA:
+        return False, "sealed_report_unsupported_schema"
+    if sealed_report.get("ai_act_pass") is not True or sealed_report.get("verdict") != "PASS_EU_AI_ACT_ANNEX_IV_SEALED":
+        return False, "sealed_report_not_pass"
+
+    cert = sealed_report.get("certificate")
+    ok_cert, cert_reason = verify_ai_act_bundle(cert, ca_file=ca_file)
+    if not ok_cert:
+        return False, cert_reason
+    assert isinstance(cert, Mapping)
+    payload = cert["payload"]
+
+    if sealed_report.get("subject") != cert.get("subject"):
+        return False, "sealed_report_subject_mismatch"
+
+    audit = sealed_report.get("annex_iv_audit")
+    ok_audit, audit_reason = verify_annex_iv_audit_integrity(audit)
+    if not ok_audit:
+        return False, audit_reason
+    assert isinstance(audit, Mapping)
+    if audit.get("all_sections_pass") is not True or audit.get("completeness_score") != 100.0 or audit.get("gap_cnt") != 0:
+        return False, "sealed_report_audit_not_complete"
+
+    if audit["report_sha256"] != payload.get("annex_iv_audit_report_sha256"):
+        return False, "annex_iv_audit_payload_binding_mismatch"
+    if audit["annex_iv_merkle_root"] != payload.get("annex_iv_merkle_root"):
+        return False, "annex_iv_merkle_root_binding_mismatch"
+    if audit["annex_iv_evidence_merkle_root"] != payload.get("annex_iv_evidence_merkle_root"):
+        return False, "annex_iv_evidence_merkle_root_binding_mismatch"
+    if audit["sections_passed_cnt"] != payload.get("annex_iv_sections_verified_cnt"):
+        return False, "annex_iv_sections_count_binding_mismatch"
+    if audit["controls_verified_cnt"] != payload.get("annex_iv_controls_verified_cnt"):
+        return False, "annex_iv_controls_count_binding_mismatch"
+
+    eu_doc = sealed_report.get("eu_doc_annex_v")
+    if not isinstance(eu_doc, Mapping):
+        return False, "eu_doc_annex_v_not_mapping"
+    recomputed_doc_sha = sha256_hex(canonical_json(eu_doc))
+    if recomputed_doc_sha != payload.get("annex_v_doc_sha256"):
+        return False, "eu_doc_annex_v_sha256_mismatch"
+
+    tech_ev = eu_doc.get("technical_evidence")
+    if not isinstance(tech_ev, Mapping):
+        return False, "eu_doc_technical_evidence_missing"
+    for field in (
+        "high_risk_category",
+        "annex_iv_merkle_root",
+        "annex_iv_evidence_merkle_root",
+        "annex_iv_audit_report_sha256",
+        "art12_log_chain_head_sha256",
+        "art12_log_retention_days",
+    ):
+        if tech_ev.get(field) != payload.get(field):
+            return False, f"eu_doc_technical_evidence_mismatch:{field}"
+
+    seal = sealed_report.get("seal")
+    if not isinstance(seal, Mapping):
+        return False, "report_seal_missing"
+    expected_seal_body = {
+        "schema": REPORT_SEAL_SCHEMA,
+        "subject": cert["subject"],
+        "annex_iv_audit_sha256": audit["report_sha256"],
+        "annex_iv_merkle_root": payload["annex_iv_merkle_root"],
+        "annex_iv_evidence_merkle_root": payload["annex_iv_evidence_merkle_root"],
+        "eu_doc_annex_v_sha256": payload["annex_v_doc_sha256"],
+        "certificate_payload_sha256": cert["payload_sha256"],
+        "primary_envelope_sha256": cert["primary"]["envelope_sha256"],
+        "counterparty_envelope_sha256": cert["counterparty"]["envelope_sha256"],
+        "rfc3161_tsq_sha256": cert["rfc3161_tsa"]["tsq_sha256"],
+    }
+    if set(seal.keys()) != set(expected_seal_body.keys()) | {"seal_sha256"}:
+        return False, "report_seal_unexpected_keys"
+    for k, expected_val in expected_seal_body.items():
+        if seal.get(k) != expected_val:
+            return False, f"report_seal_field_mismatch:{k}"
+    expected_seal_sha = sha256_hex(canonical_json(expected_seal_body))
+    if seal.get("seal_sha256") != expected_seal_sha:
+        return False, "report_seal_sha256_mismatch"
+
+    return True, "VERIFIED_SEALED_AI_ACT_REPORT"
 
 
 def build_sample_ai_act_package(*, fail_mode: str | None = None) -> dict[str, Any]:
@@ -371,10 +662,7 @@ def build_sample_ai_act_package(*, fail_mode: str | None = None) -> dict[str, An
         prev = entry["entry_sha256"]
         logs.append(entry)
 
-    sections = {
-        sec: {"summary": f"Verified {sec} technical dossier v3.2.1", "sha256": sha256_hex(f"annex_iv:{sec}:v3.2.1".encode())}
-        for sec in ANNEX_IV_REQUIRED_SECTIONS
-    }
+    sections = build_sample_annex_iv_sections(version_tag="v3.2.1")
 
     pkg: dict[str, Any] = {
         "system_id": "EU-CREDIT-GATE-321",
@@ -395,6 +683,26 @@ def build_sample_ai_act_package(*, fail_mode: str | None = None) -> dict[str, An
             "adversarial_robustness_tested": True,
             "cybersecurity_resilience_tested": True,
         },
+        "art9_risk_register": [
+            {
+                "risk_id": "RSK-001",
+                "hazard": "Demographic credit-scoring proxy drift",
+                "mitigated": True,
+                "residual_risk": "low",
+            },
+            {
+                "risk_id": "RSK-002",
+                "hazard": "Adversarial feature perturbation in loan application API",
+                "mitigated": True,
+                "residual_risk": "acceptable",
+            },
+        ],
+        "lifecycle_changes": [
+            {
+                "version": "3.2.1-eu",
+                "change_summary": "Calibrated subgroup parity threshold and hardened API input schema validation.",
+            }
+        ],
     }
 
     if fail_mode == "art5_prohibited":
@@ -405,17 +713,109 @@ def build_sample_ai_act_package(*, fail_mode: str | None = None) -> dict[str, An
         del pkg["annex_iv_sections"]["5_risk_management_art9"]
     elif fail_mode == "short_retention":
         pkg["art12_log_retention_days"] = 90
+    elif fail_mode == "missing_evidence_control":
+        del pkg["annex_iv_sections"]["2_design_and_development"]["evidence"]["training_validation_data_governance_art10"]
+    elif fail_mode == "placeholder_digest":
+        pkg["annex_iv_sections"]["4_performance_metrics"]["sha256"] = "0" * 64
+    elif fail_mode == "duplicate_section_hash":
+        pkg["annex_iv_sections"]["6_lifecycle_changes"]["sha256"] = pkg["annex_iv_sections"]["1_general_description"]["sha256"]
+    elif fail_mode == "content_hash_mismatch":
+        pkg["annex_iv_sections"]["1_general_description"]["evidence"]["intended_purpose_and_version"]["content"] = "Tampered specification body"
+    elif fail_mode == "missing_oversight":
+        pkg["art14_human_oversight"]["stop_button_verified"] = False
+    elif fail_mode == "low_accuracy":
+        pkg["art15_metrics"]["accuracy_score"] = 0.81
+    elif fail_mode == "missing_standards":
+        pkg["harmonised_standards"] = ""
+    elif fail_mode is not None:
+        raise ValueError(f"Unknown fail_mode: {fail_mode}")
     return pkg
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="EU AI Act (EU) 2024/1689 Annex IV & Art. 12 Sealer")
+    parser = argparse.ArgumentParser(description="EU AI Act (EU) 2024/1689 Annex IV & Art. 12 Verifier and Sealer")
     parser.add_argument("--input", type=Path, help="Path to AI Act JSON package (omit for built-in demo)")
-    parser.add_argument("--fail-mode", default=None)
+    parser.add_argument("--fail-mode", default=None, help="Built-in demo failure mode")
+    parser.add_argument("--evidence-root", type=Path, default=None, help="Base directory for artifact_path files")
+    parser.add_argument("--key-dir", type=Path, default=None, help="Base directory for Provider/Assessor Ed25519 keys")
+    parser.add_argument("--ledger", type=Path, default=None, help="Optional hash-chained JSONL ledger path")
+    parser.add_argument("--audit-only", action="store_true", help="Run deterministic Annex IV audit & gap scoring without signing")
+    parser.add_argument("--out-report", type=Path, default=None, help="Write sealed report (on PASS) or audit JSON (on FAIL)")
+    parser.add_argument("--out-dossier-md", type=Path, default=None, help="Write Markdown executive dossier")
+    parser.add_argument("--out-dossier-html", type=Path, default=None, help="Write HTML executive dossier")
+    parser.add_argument("--verify-report", type=Path, default=None, help="Offline verify a sealed report JSON file")
+    parser.add_argument("--verify-bundle", type=Path, default=None, help="Offline verify a bilateral certificate JSON file")
     args = parser.parse_args(argv)
+
+    if args.verify_report is not None:
+        try:
+            report_obj = json.loads(args.verify_report.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(json.dumps({"verified": False, "reason": f"read_error:{exc}"}, indent=2))
+            return 2
+        ok, reason = verify_sealed_ai_act_report(report_obj)
+        print(json.dumps({"verified": ok, "reason": reason}, indent=2))
+        return 0 if ok else 2
+
+    if args.verify_bundle is not None:
+        try:
+            cert_obj = json.loads(args.verify_bundle.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(json.dumps({"verified": False, "reason": f"read_error:{exc}"}, indent=2))
+            return 2
+        ok, reason = verify_ai_act_bundle(cert_obj)
+        print(json.dumps({"verified": ok, "reason": reason}, indent=2))
+        return 0 if ok else 2
+
     pkg = json.loads(args.input.read_text(encoding="utf-8")) if args.input else build_sample_ai_act_package(fail_mode=args.fail_mode)
-    res = seal_ai_act_attestation(pkg, deterministic_tsq=True)
-    print(json.dumps({"verdict": res["verdict"], "ai_act_pass": res["ai_act_pass"], "payload": res["evaluation"]["payload"]}, indent=2))
+
+    if args.audit_only:
+        ev = evaluate_ai_act_package(pkg, evidence_root=args.evidence_root)
+        out_obj = {
+            "verdict": ev["verdict"],
+            "ai_act_pass": ev["ai_act_pass"],
+            "completeness_score": ev["completeness_score"],
+            "gap_score": ev["gap_score"],
+            "blockers": ev["blockers"],
+            "annex_iv_audit": ev["annex_iv_audit"],
+            "payload": ev["payload"],
+        }
+        if args.out_report is not None:
+            args.out_report.parent.mkdir(parents=True, exist_ok=True)
+            args.out_report.write_text(json.dumps(out_obj, indent=2, sort_keys=True), encoding="utf-8")
+        print(json.dumps(out_obj, indent=2))
+        return int(ev["exit_code"])
+
+    key_base = args.key_dir if args.key_dir is not None else DEFAULT_KEY_DIR
+    res = seal_ai_act_attestation(
+        pkg,
+        provider_key_dir=key_base / "ai_act_provider",
+        assessor_key_dir=key_base / "ai_act_assessor",
+        ledger_path=args.ledger,
+        deterministic_tsq=True,
+        evidence_root=args.evidence_root,
+    )
+    if args.out_report is not None:
+        args.out_report.parent.mkdir(parents=True, exist_ok=True)
+        artifact = res["sealed_report"] if res["sealed_report"] is not None else res["evaluation"]
+        args.out_report.write_text(json.dumps(artifact, indent=2, sort_keys=True), encoding="utf-8")
+    if args.out_dossier_md is not None:
+        args.out_dossier_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_dossier_md.write_text(res["dossier_md"], encoding="utf-8")
+    if args.out_dossier_html is not None:
+        args.out_dossier_html.parent.mkdir(parents=True, exist_ok=True)
+        args.out_dossier_html.write_text(res["dossier_html"], encoding="utf-8")
+
+    summary = {
+        "verdict": res["verdict"],
+        "ai_act_pass": res["ai_act_pass"],
+        "completeness_score": res["evaluation"]["completeness_score"],
+        "gap_score": res["evaluation"]["gap_score"],
+        "seal_sha256": res["sealed_report"]["seal"]["seal_sha256"] if res["sealed_report"] else None,
+        "blockers": res["evaluation"]["blockers"],
+        "payload": res["evaluation"]["payload"],
+    }
+    print(json.dumps(summary, indent=2))
     return int(res["exit_code"])
 
 

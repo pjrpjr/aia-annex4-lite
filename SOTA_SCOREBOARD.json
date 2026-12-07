@@ -1,0 +1,30 @@
+{
+  "mission_id": "MAINLINE-M15-AIA-ANNEX4-LITE",
+  "repo_url": "https://github.com/pjrpjr/aia-annex4-lite.git",
+  "updated_utc": "2026-12-07T06:46:31Z",
+  "model": "gemini-4-neon-xhigh",
+  "tests_passed": 30,
+  "tests_total": 30,
+  "external_receipts_sha256": "8ddb1f9aa2948932a3e29db0dab0e81f8959385e7e1db5d22441c29be8b12d5d",
+  "measured_metrics": {
+    "annex_iv_section_auditors": 9,
+    "annex_iv_required_controls": 23,
+    "annex_iv_total_weight_points": 100,
+    "sample_pass_completeness_score": 100.0,
+    "sample_pass_gap_score": 0.0,
+    "sample_missing_control_completeness_score": 98.22,
+    "sample_missing_control_gap_score": 1.78,
+    "sample_missing_section_completeness_score": 86.0,
+    "sample_missing_section_gap_score": 14.0,
+    "deterministic_audit_report_sha256": "ec6f773c39761de4c3d44ef84398636f0cf66d810c2c2bddbf850e3e6f1acb24",
+    "annex_iv_merkle_root": "2f6aaba5edb4d164e366cd595cd3aa034d70fd429a26189a6b317e7b05ad87c3",
+    "annex_iv_evidence_merkle_root": "81b571ef10b012f08c66b3e68c418f82456585b10cbaa3422aa7d27e6c03dc89",
+    "external_pip_dependencies": 0,
+    "resource_warnings": 0,
+    "cli_verify_report_exit_code": 0,
+    "cli_tampered_report_exit_code": 2,
+    "cli_fail_mode_exit_code": 2
+  },
+  "verdict": "PASS_VERIFIED",
+  "next_wave_action": "Add local self-signed TSA fixture tests for RFC 3161 .tsr CA-verified anchoring, SARIF/CSV Annex IV gap export for CI gates, and 9-section interactive gap-scoring parity in docs/index.html."
+}
